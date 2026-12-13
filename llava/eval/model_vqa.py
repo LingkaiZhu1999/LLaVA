@@ -9,7 +9,7 @@ from llava.constants import IMAGE_TOKEN_INDEX, DEFAULT_IMAGE_TOKEN, DEFAULT_IM_S
 from llava.conversation import conv_templates, SeparatorStyle
 from llava.model.builder import load_pretrained_model
 from llava.utils import disable_torch_init
-from llava.mm_utils import tokenizer_image_token, process_images, get_model_name_from_path
+from llava.mm_utils import tokenizer_image_token, process_images, get_model_name_from_path, load_image_rgb
 
 from PIL import Image
 import math
@@ -36,7 +36,8 @@ def eval_model(args):
     questions = [json.loads(q) for q in open(os.path.expanduser(args.question_file), "r")]
     questions = get_chunk(questions, args.num_chunks, args.chunk_idx)
     answers_file = os.path.expanduser(args.answers_file)
-    os.makedirs(os.path.dirname(answers_file), exist_ok=True)
+    if os.path.dirname(answers_file):
+        os.makedirs(os.path.dirname(answers_file), exist_ok=True)
     ans_file = open(answers_file, "w")
     for line in tqdm(questions):
         idx = line["question_id"]
@@ -55,18 +56,19 @@ def eval_model(args):
 
         input_ids = tokenizer_image_token(prompt, tokenizer, IMAGE_TOKEN_INDEX, return_tensors='pt').unsqueeze(0).cuda()
 
-        image = Image.open(os.path.join(args.image_folder, image_file)).convert('RGB')
+        image = load_image_rgb(os.path.join(args.image_folder, image_file))
         image_tensor = process_images([image], image_processor, model.config)[0]
 
         with torch.inference_mode():
             output_ids = model.generate(
                 input_ids,
-                images=image_tensor.unsqueeze(0).half().cuda(),
+                images=image_tensor.unsqueeze(0).to(dtype=model.dtype, device='cuda'),
                 image_sizes=[image.size],
                 do_sample=True if args.temperature > 0 else False,
-                temperature=args.temperature,
+                temperature=args.temperature if args.temperature > 0 else None,
                 top_p=args.top_p,
                 num_beams=args.num_beams,
+                pad_token_id=tokenizer.eos_token_id,
                 # no_repeat_ngram_size=3,
                 max_new_tokens=1024,
                 use_cache=True)

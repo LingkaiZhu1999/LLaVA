@@ -14,9 +14,17 @@
 
 
 from abc import ABC, abstractmethod
+import inspect
 
 import torch
 import torch.nn as nn
+
+
+def _torch_load(path, map_location='cpu'):
+    load_kwargs = {'map_location': map_location}
+    if 'weights_only' in inspect.signature(torch.load).parameters:
+        load_kwargs['weights_only'] = False
+    return torch.load(path, **load_kwargs)
 
 from .multimodal_encoder.builder import build_vision_tower
 from .multimodal_projector.builder import build_vision_projector
@@ -90,11 +98,18 @@ class LlavaMetaModel:
                 p.requires_grad = True
 
         if pretrain_mm_mlp_adapter is not None:
-            mm_projector_weights = torch.load(pretrain_mm_mlp_adapter, map_location='cpu')
+            mm_projector_weights = _torch_load(pretrain_mm_mlp_adapter, map_location='cpu')
             def get_w(weights, keyword):
                 return {k.split(keyword + '.')[1]: v for k, v in weights.items() if keyword in k}
 
-            self.mm_projector.load_state_dict(get_w(mm_projector_weights, 'mm_projector'))
+            proj_state = get_w(mm_projector_weights, 'mm_projector')
+            proj_params = list(self.mm_projector.parameters())
+            if any(hasattr(p, "ds_id") for p in proj_params):
+                from deepspeed import zero
+                with zero.GatheredParameters(proj_params, modifier_rank=0):
+                    self.mm_projector.load_state_dict(proj_state)
+            else:
+                self.mm_projector.load_state_dict(proj_state)
 
 
 def unpad_image(tensor, original_size):
@@ -180,7 +195,7 @@ class LlavaMetaForCausalLM(ABC):
                             image_feature = unpad_image(image_feature, image_sizes[image_idx])
                             image_feature = torch.cat((
                                 image_feature,
-                                self.model.image_newline[:, None, None].expand(*image_feature.shape[:-1], 1).to(image_feature.device)
+                                self.get_model().image_newline[:, None, None].expand(*image_feature.shape[:-1], 1).to(image_feature.device)
                             ), dim=-1)
                             image_feature = image_feature.flatten(1, 2).transpose(0, 1)
                         else:
@@ -192,7 +207,7 @@ class LlavaMetaForCausalLM(ABC):
                         if 'unpad' in mm_patch_merge_type:
                             image_feature = torch.cat((
                                 image_feature,
-                                self.model.image_newline[None].to(image_feature.device)
+                                self.get_model().image_newline[None].to(image_feature.device)
                             ), dim=0)
                     new_image_features.append(image_feature)
                 image_features = new_image_features
@@ -306,6 +321,7 @@ class LlavaMetaForCausalLM(ABC):
                     attention_mask[i, :cur_len] = True
                     position_ids[i, :cur_len] = torch.arange(0, cur_len, dtype=position_ids.dtype, device=position_ids.device)
 
+        has_padding = any(x.shape[0] != max_len for x in new_input_embeds)
         new_input_embeds = torch.stack(new_input_embeds_padded, dim=0)
 
         if _labels is None:
@@ -314,7 +330,10 @@ class LlavaMetaForCausalLM(ABC):
             new_labels = new_labels_padded
 
         if _attention_mask is None:
-            attention_mask = None
+            if batch_size > 1 and has_padding:
+                attention_mask = attention_mask.to(dtype=torch.bool)
+            else:
+                attention_mask = None
         else:
             attention_mask = attention_mask.to(dtype=_attention_mask.dtype)
 
@@ -351,7 +370,7 @@ class LlavaMetaForCausalLM(ABC):
                     p.requires_grad = False
 
             if model_args.pretrain_mm_mlp_adapter:
-                mm_projector_weights = torch.load(model_args.pretrain_mm_mlp_adapter, map_location='cpu')
+                mm_projector_weights = _torch_load(model_args.pretrain_mm_mlp_adapter, map_location='cpu')
                 embed_tokens_weight = mm_projector_weights['model.embed_tokens.weight']
                 assert num_new_tokens == 2
                 if input_embeddings.shape == embed_tokens_weight.shape:

@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 import json
 import logging
 import pathlib
+import re
 from typing import Dict, Optional, Sequence, List
 
 import torch
@@ -33,7 +34,7 @@ from llava.train.llava_trainer import LLaVATrainer
 
 from llava import conversation as conversation_lib
 from llava.model import *
-from llava.mm_utils import tokenizer_image_token
+from llava.mm_utils import tokenizer_image_token, load_image_rgb
 
 from PIL import Image
 
@@ -64,12 +65,15 @@ class ModelArguments:
     mm_use_im_patch_token: bool = field(default=True)
     mm_patch_merge_type: Optional[str] = field(default='flat')
     mm_vision_select_feature: Optional[str] = field(default="patch")
+    attn_implementation: Optional[str] = field(default=None)
 
 
 @dataclass
 class DataArguments:
     data_path: str = field(default=None,
                            metadata={"help": "Path to the training data."})
+    eval_data_path: Optional[str] = field(default=None,
+                           metadata={"help": "Optional path to the evaluation data."})
     lazy_preprocess: bool = False
     is_multimodal: bool = False
     image_folder: Optional[str] = field(default=None)
@@ -143,9 +147,9 @@ def get_peft_state_maybe_zero_3(named_params, bias):
                 lora_bias_names.add(bias_name)
             elif "bias" in k:
                 maybe_lora_bias[k] = t
-        for k, t in maybe_lora_bias:
-            if bias_name in lora_bias_names:
-                to_return[bias_name] = t
+        for k, t in maybe_lora_bias.items():
+            if k in lora_bias_names:
+                to_return[k] = t
     else:
         raise NotImplementedError
     to_return = {k: maybe_zero_3(v, ignore_status=True) for k, v in to_return.items()}
@@ -193,11 +197,11 @@ def safe_save_model_for_hf_trainer(trainer: transformers.Trainer,
             keys_to_match.extend(['embed_tokens', 'embed_in'])
 
         weight_to_save = get_mm_adapter_state_maybe_zero_3(trainer.model.named_parameters(), keys_to_match)
-        trainer.model.config.save_pretrained(output_dir)
 
         current_folder = output_dir.split('/')[-1]
         parent_folder = os.path.dirname(output_dir)
-        if trainer.args.local_rank == 0 or trainer.args.local_rank == -1:
+        if trainer.args.should_save:
+            trainer.model.config.save_pretrained(output_dir)
             if current_folder.startswith('checkpoint-'):
                 mm_projector_folder = os.path.join(parent_folder, "mm_projector")
                 os.makedirs(mm_projector_folder, exist_ok=True)
@@ -380,7 +384,7 @@ def preprocess_llama_2(
             if rou == "":
                 break
 
-            parts = rou.split(sep)
+            parts = rou.split(sep, 1)
             if len(parts) != 2:
                 break
             parts[0] += sep
@@ -462,7 +466,7 @@ def preprocess_v1(
             if rou == "":
                 break
 
-            parts = rou.split(sep)
+            parts = rou.split(sep, 1)
             if len(parts) != 2:
                 break
             parts[0] += sep
@@ -550,7 +554,7 @@ def preprocess_mpt(
             if rou == "":
                 break
 
-            parts = rou.split(sep)
+            parts = rou.split(sep, 1)
             if len(parts) != 2:
                 break
             parts[0] += sep
@@ -698,7 +702,7 @@ class LazySupervisedDataset(Dataset):
             image_file = self.list_data_dict[i]['image']
             image_folder = self.data_args.image_folder
             processor = self.data_args.image_processor
-            image = Image.open(os.path.join(image_folder, image_file)).convert('RGB')
+            image = load_image_rgb(os.path.join(image_folder, image_file))
             if self.data_args.image_aspect_ratio == 'pad':
                 def expand2square(pil_img, background_color):
                     width, height = pil_img.size
@@ -779,9 +783,14 @@ def make_supervised_data_module(tokenizer: transformers.PreTrainedTokenizer,
     train_dataset = LazySupervisedDataset(tokenizer=tokenizer,
                                 data_path=data_args.data_path,
                                 data_args=data_args)
+    eval_dataset = None
+    if data_args.eval_data_path is not None:
+        eval_dataset = LazySupervisedDataset(tokenizer=tokenizer,
+                                    data_path=data_args.eval_data_path,
+                                    data_args=data_args)
     data_collator = DataCollatorForSupervisedDataset(tokenizer=tokenizer)
     return dict(train_dataset=train_dataset,
-                eval_dataset=None,
+                eval_dataset=eval_dataset,
                 data_collator=data_collator)
 
 
@@ -792,6 +801,7 @@ def train(attn_implementation=None):
         (ModelArguments, DataArguments, TrainingArguments))
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
     local_rank = training_args.local_rank
+    attn_implementation = attn_implementation or model_args.attn_implementation
     compute_dtype = (torch.float16 if training_args.fp16 else (torch.bfloat16 if training_args.bf16 else torch.float32))
 
     bnb_model_from_pretrained_args = {}
@@ -813,14 +823,40 @@ def train(attn_implementation=None):
             )
         ))
 
+    model_type = None
+    try:
+        base_cfg = transformers.AutoConfig.from_pretrained(
+            model_args.model_name_or_path,
+            cache_dir=training_args.cache_dir,
+        )
+        model_type = getattr(base_cfg, "model_type", None)
+    except Exception:
+        model_type = None
+
+    name_lower = model_args.model_name_or_path.lower()
+    is_mpt = (model_type in ('mpt', 'llava_mpt')) or (
+        model_type is None and bool(re.search(r'(?:^|[-_/])mpt(?:$|[-_/])', name_lower))
+    )
+    is_mistral = (model_type in ('mistral', 'llava_mistral')) or (
+        model_type is None and 'mistral' in name_lower
+    )
+
     if model_args.vision_tower is not None:
-        if 'mpt' in model_args.model_name_or_path:
+        if is_mpt:
             config = transformers.AutoConfig.from_pretrained(model_args.model_name_or_path, trust_remote_code=True)
             config.attn_config['attn_impl'] = training_args.mpt_attn_impl
             model = LlavaMptForCausalLM.from_pretrained(
                 model_args.model_name_or_path,
                 config=config,
                 cache_dir=training_args.cache_dir,
+                **bnb_model_from_pretrained_args
+            )
+        elif is_mistral:
+            model = LlavaMistralForCausalLM.from_pretrained(
+                model_args.model_name_or_path,
+                cache_dir=training_args.cache_dir,
+                attn_implementation=attn_implementation,
+                torch_dtype=(torch.bfloat16 if training_args.bf16 else None),
                 **bnb_model_from_pretrained_args
             )
         else:
@@ -832,7 +868,7 @@ def train(attn_implementation=None):
                 **bnb_model_from_pretrained_args
             )
     else:
-        model = transformers.LlamaForCausalLM.from_pretrained(
+        model = transformers.AutoModelForCausalLM.from_pretrained(
             model_args.model_name_or_path,
             cache_dir=training_args.cache_dir,
             attn_implementation=attn_implementation,
@@ -875,7 +911,7 @@ def train(attn_implementation=None):
         rank0_print("Adding LoRA adapters...")
         model = get_peft_model(model, lora_config)
 
-    if 'mpt' in model_args.model_name_or_path:
+    if is_mpt:
         tokenizer = transformers.AutoTokenizer.from_pretrained(
             model_args.model_name_or_path,
             cache_dir=training_args.cache_dir,
@@ -914,7 +950,7 @@ def train(attn_implementation=None):
         )
         
         vision_tower = model.get_vision_tower()
-        vision_tower.to(dtype=torch.bfloat16 if training_args.bf16 else torch.float16, device=training_args.device)
+        vision_tower.to(dtype=compute_dtype, device=training_args.device)
 
         data_args.image_processor = vision_tower.image_processor
         data_args.is_multimodal = True
@@ -963,7 +999,11 @@ def train(attn_implementation=None):
                     args=training_args,
                     **data_module)
 
-    if list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
+    resumable_ckpts = [
+        p for p in pathlib.Path(training_args.output_dir).glob("checkpoint-*")
+        if (p / "trainer_state.json").exists()
+    ]
+    if not model_args.tune_mm_mlp_adapter and resumable_ckpts:
         trainer.train(resume_from_checkpoint=True)
     else:
         trainer.train()
@@ -978,7 +1018,7 @@ def train(attn_implementation=None):
         non_lora_state_dict = get_peft_state_non_lora_maybe_zero_3(
             model.named_parameters()
         )
-        if training_args.local_rank == 0 or training_args.local_rank == -1:
+        if training_args.should_save:
             model.config.save_pretrained(training_args.output_dir)
             model.save_pretrained(training_args.output_dir, state_dict=state_dict)
             torch.save(non_lora_state_dict, os.path.join(training_args.output_dir, 'non_lora_trainables.bin'))

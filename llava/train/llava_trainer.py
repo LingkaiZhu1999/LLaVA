@@ -208,6 +208,9 @@ class LLaVATrainer(Trainer):
                     },
                 ]
 
+            optimizer_grouped_parameters = [
+                group for group in optimizer_grouped_parameters if len(group["params"]) > 0
+            ]
             optimizer_cls, optimizer_kwargs = Trainer.get_optimizer_cls_and_kwargs(self.args)
 
             self.optimizer = optimizer_cls(optimizer_grouped_parameters, **optimizer_kwargs)
@@ -242,7 +245,8 @@ class LLaVATrainer(Trainer):
 
             weight_to_save = get_mm_adapter_state_maybe_zero_3(self.model.named_parameters(), keys_to_match)
 
-            if self.args.local_rank == 0 or self.args.local_rank == -1:
+            if self.args.should_save:
+                os.makedirs(output_dir, exist_ok=True)
                 self.model.config.save_pretrained(output_dir)
                 torch.save(weight_to_save, os.path.join(output_dir, f'mm_projector.bin'))
         else:

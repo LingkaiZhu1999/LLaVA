@@ -149,6 +149,26 @@ def load_image_from_base64(image):
     return Image.open(BytesIO(base64.b64decode(image)))
 
 
+def load_image_rgb(image_path):
+    """Load an image as 8-bit RGB, safely handling 16-bit/float medical grayscale and transparent PNGs."""
+    with Image.open(image_path) as image:
+        if image.mode.startswith("I") or image.mode == "F":
+            import numpy as np
+            arr = np.array(image, dtype=np.float32)
+            arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+            arr_min, arr_max = float(arr.min()), float(arr.max())
+            if arr_max > arr_min:
+                arr = np.clip((arr - arr_min) / (arr_max - arr_min) * 255.0, 0.0, 255.0)
+            else:
+                arr = np.zeros_like(arr)
+            return Image.fromarray(arr.astype(np.uint8), mode="L").convert("RGB")
+        if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
+            rgba = image.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            return Image.alpha_composite(bg, rgba).convert("RGB")
+        return image.convert("RGB")
+
+
 def expand2square(pil_img, background_color):
     width, height = pil_img.size
     if width == height:

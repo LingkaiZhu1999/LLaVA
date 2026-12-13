@@ -358,6 +358,19 @@ conv_mistral_instruct = Conversation(
     sep2="</s>",
 )
 
+conv_llava_med_mistral = Conversation(
+    system="You are LLaVA-Med, a large language and vision assistant trained by biomedical researchers. "
+           "You are able to understand the biomedical visual content that the user provides, "
+           "and assist the user with a variety of medical and clinical tasks using natural language.",
+    roles=("USER", "ASSISTANT"),
+    version="llama_v2",
+    messages=(),
+    offset=0,
+    sep_style=SeparatorStyle.LLAMA_2,
+    sep="",
+    sep2="</s>",
+)
+
 conv_chatml_direct = Conversation(
     system="""<|im_start|>system
 Answer the questions.""",
@@ -377,6 +390,7 @@ conv_templates = {
     "vicuna_v1": conv_vicuna_v1,
     "llama_2": conv_llama_2,
     "mistral_instruct": conv_mistral_instruct,
+    "llava_med_mistral": conv_llava_med_mistral,
     "chatml_direct": conv_chatml_direct,
     "mistral_direct": conv_chatml_direct,
 
