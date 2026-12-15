@@ -64,12 +64,13 @@ if [[ "${ARCH}" == "aarch64" ]]; then
     # compatible with NVIDIA GH200 (Hopper sm_90), plus binary-wheel-friendly dependencies.
     uv pip install --index-url "${TORCH_INDEX_URL}" \
         "torch==${TORCH_VERSION}" "torchvision==${TORCHVISION_VERSION}"
-    uv pip install \
+    uv pip install --no-upgrade \
+        "torch==${TORCH_VERSION}" "torchvision==${TORCHVISION_VERSION}" \
         "setuptools" "wheel" "psutil" "ninja" "packaging" \
         "transformers==4.37.2" "tokenizers==0.15.1" "sentencepiece>=0.2.0" \
         "huggingface-hub==0.25.2" "accelerate==0.27.2" "peft==0.8.2" "deepspeed>=0.14.0" \
         "einops==0.6.1" "einops-exts==0.0.4" "timm==0.6.13" \
-        "numpy<2" "scikit-learn" "pillow" "shortuuid" "requests" "httpx==0.24.0" \
+        "numpy<2" "pyarrow<19" "scikit-learn" "pillow" "shortuuid" "requests" "httpx==0.24.0" \
         "pydantic" "markdown2[all]" "fastapi" "uvicorn" "gradio==4.16.0" "gradio_client==0.8.1" \
         "wandb"
     uv pip install --no-deps -e .
@@ -77,7 +78,7 @@ else
     # Single-pass install on x86_64 so unpinned deps in pyproject.toml cannot upgrade pins
     uv pip install \
         "setuptools" "wheel" "psutil" \
-        "peft==0.8.2" "bitsandbytes==0.43.1" "numpy<2" "huggingface-hub==0.25.2" \
+        "peft==0.8.2" "bitsandbytes==0.43.1" "numpy<2" "pyarrow<19" "huggingface-hub==0.25.2" \
         -e ".[train]"
 fi
 

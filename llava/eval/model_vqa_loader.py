@@ -17,9 +17,15 @@ import math
 
 
 def split_list(lst, n):
-    """Split a list into n (roughly) equal-sized chunks"""
-    chunk_size = math.ceil(len(lst) / n)  # integer division
-    return [lst[i:i+chunk_size] for i in range(0, len(lst), chunk_size)]
+    """Split a list into n balanced chunks (always returns exactly n chunks)."""
+    base, rem = divmod(len(lst), n)
+    chunks = []
+    start = 0
+    for i in range(n):
+        end = start + base + (1 if i < rem else 0)
+        chunks.append(lst[start:end])
+        start = end
+    return chunks
 
 
 def get_chunk(lst, n, k):
@@ -82,7 +88,10 @@ def eval_model(args):
     disable_torch_init()
     model_path = os.path.expanduser(args.model_path)
     model_name = get_model_name_from_path(model_path)
-    tokenizer, model, image_processor, context_len = load_pretrained_model(model_path, args.model_base, model_name)
+    dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+    tokenizer, model, image_processor, context_len = load_pretrained_model(
+        model_path, args.model_base, model_name, torch_dtype=dtype_map[args.dtype]
+    )
 
     questions = [json.loads(q) for q in open(os.path.expanduser(args.question_file), "r")]
     questions = get_chunk(questions, args.num_chunks, args.chunk_idx)
@@ -142,6 +151,7 @@ if __name__ == "__main__":
     parser.add_argument("--top_p", type=float, default=None)
     parser.add_argument("--num_beams", type=int, default=1)
     parser.add_argument("--max_new_tokens", type=int, default=128)
+    parser.add_argument("--dtype", type=str, default="fp16", choices=["bf16", "fp16", "fp32"])
     args = parser.parse_args()
 
     eval_model(args)

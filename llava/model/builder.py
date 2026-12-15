@@ -51,6 +51,7 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
         kwargs['load_in_4bit'] = True
         kwargs['quantization_config'] = BitsAndBytesConfig(
             load_in_4bit=True,
+            llm_int8_skip_modules=["mm_projector"],
             bnb_4bit_compute_dtype=load_dtype,
             bnb_4bit_use_double_quant=True,
             bnb_4bit_quant_type='nf4'
@@ -91,13 +92,11 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
             warnings.warn('Detected a LoRA model but no `model_base` is provided. If you are loading a LoRA model, please provide the `model_base` argument. Detailed instruction: https://github.com/haotian-liu/LLaVA#launch-a-model-worker-lora-weights-unmerged.')
         if is_lora and model_base is not None:
             if is_mistral:
-                from llava.model.language_model.llava_mistral import LlavaMistralConfig, LlavaMistralForCausalLM
                 lora_cfg_pretrained = LlavaMistralConfig.from_pretrained(model_path)
                 tokenizer = AutoTokenizer.from_pretrained(model_base, use_fast=False)
                 print('Loading LLaVA-Mistral from base model...')
                 model = LlavaMistralForCausalLM.from_pretrained(model_base, low_cpu_mem_usage=True, config=lora_cfg_pretrained, **kwargs)
             else:
-                from llava.model.language_model.llava_llama import LlavaConfig
                 lora_cfg_pretrained = LlavaConfig.from_pretrained(model_path)
                 tokenizer = AutoTokenizer.from_pretrained(model_base, use_fast=False)
                 print('Loading LLaVA from base model...')
@@ -203,12 +202,26 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
             tokenizer.add_tokens([DEFAULT_IM_START_TOKEN, DEFAULT_IM_END_TOKEN], special_tokens=True)
         model.resize_token_embeddings(len(tokenizer))
 
+        if hasattr(model.get_model(), "mm_projector") and not (load_4bit or load_8bit):
+            model.get_model().mm_projector.to(dtype=load_dtype)
+
         if load_vision_tower:
             vision_tower = model.get_vision_tower()
             if not vision_tower.is_loaded:
                 vision_tower.load_model(device_map=device_map)
-            if device_map != 'auto':
-                vision_tower.to(device=device_map, dtype=load_dtype)
+            concrete_device = None
+            if isinstance(device_map, (torch.device, int)):
+                concrete_device = device_map
+            elif isinstance(device_map, str) and device_map not in ("auto", "balanced", "balanced_low_0", "sequential"):
+                concrete_device = device_map
+            elif hasattr(model.get_model(), "mm_projector"):
+                proj_params = list(model.get_model().mm_projector.parameters())
+                if proj_params and proj_params[0].device.type != "meta":
+                    concrete_device = proj_params[0].device
+            if concrete_device is not None:
+                vision_tower.to(device=concrete_device, dtype=load_dtype)
+            else:
+                vision_tower.to(dtype=load_dtype)
             image_processor = vision_tower.image_processor
 
     if hasattr(model.config, "max_sequence_length"):
